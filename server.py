@@ -6,9 +6,16 @@ import hmac
 import io
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any
+
+from dotenv import load_dotenv
+
+# Load local .env before importing torch so CUDA_VISIBLE_DEVICES and SDXL_API_TOKEN
+# work in native uvicorn runs without overriding explicit process/Docker env vars.
+load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
 from diffusers import (
     AutoencoderKL,
@@ -28,7 +35,7 @@ from torchao.quantization import Int8WeightOnlyConfig, quantize_
 
 SDXL_MODEL_ID = os.getenv("SDXL_MODEL_ID", "SG161222/RealVisXL_V5.0")
 SDXL_VAE_ID = os.getenv("SDXL_VAE_ID", "madebyollin/sdxl-vae-fp16-fix")
-SDXL_API_TOKEN = os.getenv("SDXL_API_TOKEN", "")
+SDXL_API_TOKEN = (os.getenv("SDXL_API_TOKEN") or os.getenv("SDXL_API_KEY") or "").strip()
 SDXL_DEFAULT_STEPS = int(os.getenv("SDXL_DEFAULT_STEPS", "25"))
 SDXL_DEFAULT_CFG = float(os.getenv("SDXL_DEFAULT_CFG", "6.0"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
@@ -66,15 +73,30 @@ queue_lock = asyncio.Lock()
 # Auth
 # ---------------------------------------------------------------------------
 
-def verify_token(authorization: str | None = Header(default=None)) -> None:
-    """Require Bearer token on all generation endpoints when SDXL_API_TOKEN is set."""
+def verify_token(
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> None:
+    """Require a valid API key (Bearer token or X-API-Key) on all generation endpoints."""
     if not SDXL_API_TOKEN:
-        return
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization header")
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), SDXL_API_TOKEN):
-        raise HTTPException(status_code=401, detail="Invalid API token")
+        raise HTTPException(
+            status_code=503,
+            detail="Server misconfigured: SDXL_API_TOKEN is not set",
+        )
+
+    provided: str | None = None
+    if authorization:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise HTTPException(status_code=401, detail="Invalid Authorization header")
+        provided = token.strip()
+    elif x_api_key:
+        provided = x_api_key.strip()
+
+    if not provided:
+        raise HTTPException(status_code=401, detail="Missing API key")
+    if not hmac.compare_digest(provided, SDXL_API_TOKEN):
+        raise HTTPException(status_code=401, detail="Invalid API key")
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +204,10 @@ def _load_pipeline() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not SDXL_API_TOKEN:
+        raise RuntimeError(
+            "SDXL_API_TOKEN is required. Set SDXL_API_TOKEN in .env or environment variables."
+        )
     loader_task = asyncio.create_task(asyncio.to_thread(_load_pipeline))
     yield
     if not loader_task.done():

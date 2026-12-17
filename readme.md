@@ -12,7 +12,7 @@ Point your StyleGenAI backend's `STABILITY_API_HOST` at this service to replace 
 - **Best free low-VRAM quality**: Defaults to `SG161222/RealVisXL_V5.0` + `madebyollin/sdxl-vae-fp16-fix` with **DPM++ 2M Karras** (25 steps, CFG `6.0`).
 - **50% less peak VRAM**: `torchao` **INT8 Weight-Only** quantization across all `nn.Linear` layers + VAE tiling & slicing drops peak VRAM from **`10.12 GB` → `5.02 GB`** with identical visual quality.
 - **No 77-token prompt truncation**: Built-in chunked dual-CLIP encoder preserves 100+ token fashion prompts (lighting, framing, fabric weave) without extra packages.
-- **Production guards**: Constant-time Bearer auth (`hmac.compare_digest`), `--workers 1`, bounded async queue (`MAX_QUEUE_DEPTH=4`), disconnect check before GPU work, and non-blocking background startup.
+- **Production guards**: Required fail-closed API key loaded from `.env` (`Authorization: Bearer <key>` or `X-API-Key: <key>`, verified with `hmac.compare_digest`), `--workers 1`, bounded async queue (`MAX_QUEUE_DEPTH=4`), disconnect check before GPU work, and non-blocking background startup.
 
 ---
 
@@ -30,7 +30,7 @@ Detailed Mermaid sequence diagrams and deep-dive theory are in [docs/architectur
 Requires an NVIDIA GPU host with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
 ```bash
-cp .env.example .env          # set SDXL_API_TOKEN (and optionally SDXL_PORT)
+cp .env.example .env          # set a strong SDXL_API_TOKEN (e.g. openssl rand -hex 32)
 docker compose up -d --build
 curl -fsS http://localhost:8009/health
 ```
@@ -45,9 +45,8 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install --index-url https://download.pytorch.org/whl/cu128 torch   # install CUDA torch first
 pip install -r requirements.txt
 
-export CUDA_VISIBLE_DEVICES=1
+cp .env.example .env          # set SDXL_API_TOKEN (auto-loaded from .env on startup)
 export HF_HOME="$HOME/.cache/huggingface"
-export SDXL_API_TOKEN=change-me
 
 # Always run with --workers 1 so only one copy of the model loads into VRAM
 uvicorn server:app --host 0.0.0.0 --port 8009 --workers 1
@@ -141,7 +140,7 @@ HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 .venv/bin/python bench
 |---|---|---|
 | `SDXL_MODEL_ID` | `SG161222/RealVisXL_V5.0` | Hugging Face SDXL checkpoint ID |
 | `SDXL_VAE_ID` | `madebyollin/sdxl-vae-fp16-fix` | fp16-safe VAE checkpoint |
-| `SDXL_API_TOKEN` | `""` | Bearer token for generation endpoints (empty disables auth) |
+| `SDXL_API_TOKEN` | *(required)* | API key in `.env` required on generation endpoints via `Authorization: Bearer <key>` or `X-API-Key: <key>` (also accepts `SDXL_API_KEY` alias; server refuses startup if unset) |
 | `SDXL_DEFAULT_STEPS` | `25` | Default denoising steps (fixed for v2beta Core) |
 | `SDXL_DEFAULT_CFG` | `6.0` | Default CFG scale (fixed for v2beta Core) |
 | `SDXL_PORT` | `8009` | Host port mapped by Docker Compose (container listens on `8009`) |

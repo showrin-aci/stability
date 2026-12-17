@@ -2,6 +2,7 @@
 #   pip install --index-url https://download.pytorch.org/whl/cu128 torch
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30,<1.0
+python-dotenv>=1.0,<2.0
 python-multipart>=0.0.9,<1.0
 diffusers>=0.30,<1.0
 transformers>=4.44,<5.0
