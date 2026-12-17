@@ -117,17 +117,7 @@ All rows below were measured on the **same royal-blue crochet dress prompt** (`8
 
 ![Inference Latency and Efficiency Trade-Off (NVIDIA RTX PRO 6000 Blackwell)](docs/assets/benchmark_latency.jpg)
 
-| Configuration | Model | Precision / Optimization | Steps / CFG | Model VRAM | Peak VRAM | 1st Render | Steady Render | Notes |
-|---|---|---|---|---:|---:|---:|---:|---|
-| **Production (`v2beta Core` HTTP)** *(default)* | **`RealVisXL V5.0`** | **INT8 Weight-Only (ALL) + VAE tiling/slicing** | **25 / 6.0** | **4.41 GB** | **5.02 GB** | **2.83 s** | **2.36 s** | **Best overall (Free → Low VRAM → Quality → Speed)**; -50% VRAM, BF16-identical quality |
-| BF16 Baseline | `RealVisXL V5.0` | BF16 eager (DPM++ 2M Karras) | 25 / 6.0 | 7.81 GB | 10.12 GB | 2.91 s | 2.10 s | Reference quality & speed |
-| BF16 + `torch.compile` | `RealVisXL V5.0` | BF16 + Triton compile | 25 / 6.0 | 7.82 GB | 10.12 GB | 85.82 s | 1.79 s | Fastest full-quality (-15%), 86 s one-time warmup |
-| INT8 Weight-Only (UNet) | `RealVisXL V5.0` | INT8 W8A16 (UNet only) | 25 / 6.0 | 5.10 GB | 7.40 GB | 2.67 s | 2.66 s | Saves 2.72 GB VRAM; +27% slower from dequant |
-| INT8 Weight-Only (ALL, no tiling) | `RealVisXL V5.0` | INT8 W8A16 (UNet+CLIP+VAE) | 25 / 6.0 | 4.43 GB | 6.73 GB | 2.69 s | 2.69 s | Adding VAE tiling cuts another 1.71 GB peak |
-| INT8 W8A8 Dynamic (eager) | `RealVisXL V5.0` | INT8 W8A8 eager | 25 / 6.0 | 5.10 GB | 7.40 GB | 23.22 s | 23.19 s | 11× slower without kernel fusion |
-| INT8 W8A8 Dynamic (+ compile) | `RealVisXL V5.0` | INT8 W8A8 compiled | 25 / 6.0 | 5.10 GB | — | Error | — | Fails on CFG batch-2 conditioning `Linear` layers (`M=2 <= 16`) |
-| SDXL 1.0 Base | `SDXL 1.0 Base` | BF16 eager | 25 / 7.0 | 7.81 GB | 10.12 GB | 2.48 s | 2.18 s | Same speed as RealVisXL V5.0, noticeably softer quality |
-| RealVisXL V5.0 Lightning | `RealVisXL V5.0 Lightning` | BF16 eager (DDIM) | 6 / 2.0 | 7.81 GB | 10.13 GB | 0.56 s | 0.55 s | 4× faster, but flatter lighting & requires CFG 1.5–2.0 cap |
+
 
 ### Reproducing Benchmarks & Smoke Test
 
