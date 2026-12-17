@@ -1,0 +1,31 @@
+services:
+  sdxl:
+    build: .
+    container_name: sdxl-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HF_HOME: /root/.cache/huggingface
+      # device_ids: ["1"] exposes host GPU 1 as index 0 inside the container.
+      CUDA_VISIBLE_DEVICES: "0"
+    ports:
+      - "${SDXL_PORT:-8009}:8009"
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8009/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+
+volumes:
+  hf_cache:

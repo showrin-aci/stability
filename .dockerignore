@@ -1,0 +1,15 @@
+.git
+.gitignore
+.env
+.venv
+venv
+__pycache__
+*.py[cod]
+*.log
+*.jpg
+*.jpeg
+*.png
+*.webp
+benchmarks
+docs
+readme.md

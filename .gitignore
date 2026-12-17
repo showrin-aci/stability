@@ -1,0 +1,24 @@
+# Secrets
+.env
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Generated test images (keep README sample in docs/assets)
+*.jpg
+*.jpeg
+*.png
+*.webp
+!docs/assets/*.jpg
+
+# OS
+.DS_Store
+
+# Logs & benchmark artifacts
+*.log
+benchmarks/logs/
+benchmarks/outputs/
+
