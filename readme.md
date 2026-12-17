@@ -113,6 +113,10 @@ curl -X POST http://localhost:8009/v1/generation/stable-diffusion-xl-1024-v1-0/t
 
 All rows below were measured on the **same royal-blue crochet dress prompt** (`832×1216`, `2:3`, seed `42`). Full dataset: [benchmarks/results.csv](benchmarks/results.csv).
 
+![GPU VRAM Usage Across Configurations (NVIDIA RTX PRO 6000 Blackwell)](docs/assets/benchmark_vram.jpg)
+
+![Inference Latency and Efficiency Trade-Off (NVIDIA RTX PRO 6000 Blackwell)](docs/assets/benchmark_latency.jpg)
+
 | Configuration | Model | Precision / Optimization | Steps / CFG | Model VRAM | Peak VRAM | 1st Render | Steady Render | Notes |
 |---|---|---|---|---:|---:|---:|---:|---|
 | **Production (`v2beta Core` HTTP)** *(default)* | **`RealVisXL V5.0`** | **INT8 Weight-Only (ALL) + VAE tiling/slicing** | **25 / 6.0** | **4.41 GB** | **5.02 GB** | **2.83 s** | **2.36 s** | **Best overall (Free → Low VRAM → Quality → Speed)**; -50% VRAM, BF16-identical quality |
