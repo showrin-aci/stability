@@ -22,3 +22,6 @@ __pycache__/
 benchmarks/logs/
 benchmarks/outputs/
 
+# Generated HTML docs
+index.html
+

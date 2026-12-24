@@ -9,6 +9,7 @@ services:
       HF_HOME: /root/.cache/huggingface
       # device_ids: ["1"] exposes host GPU 1 as index 0 inside the container.
       CUDA_VISIBLE_DEVICES: "0"
+      SDXL_REQUIRE_CUDA: "true"
     ports:
       - "${SDXL_PORT:-8009}:8009"
     volumes:

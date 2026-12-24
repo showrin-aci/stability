@@ -5,14 +5,17 @@ A standalone, low-VRAM **SDXL text-to-image microservice** built with FastAPI an
 Point your StyleGenAI backend's `STABILITY_API_HOST` at this service to replace paid Stability AI cloud calls (~\$0.03/image) with **\$0 marginal-cost** local GPU inference — using **`5.02 GB` peak VRAM** and **`2.36 s`** end-to-end latency on an NVIDIA RTX PRO 6000 Blackwell GPU.
 
 ### Highlights
-- **Drop-in Stability AI contract** for text-to-image:
+- **Drop-in Stability AI contract** for text-to-image + bulk batching:
   - `POST /v2beta/stable-image/generate/core` — multipart form in → raw JPEG/PNG/WebP bytes out (trend images & core renders)
   - `POST /v1/generation/{engine_id}/text-to-image` — JSON in → `{"artifacts": [{"base64": "..."}]}` out (concept renders)
-  - `GET /health` — unauthenticated readiness probe (`503` while loading, `200` when ready)
+  - `POST /batch` — lower-priority multi-prompt JSON batch endpoint with per-item error isolation
+  - `GET /health` — unauthenticated readiness probe (`503` while loading, `200` when ready, `500` on load error)
+  - `GET /metrics` — Prometheus-compatible queue, inference, batch-size, encode-time, and VRAM metrics
 - **Best free low-VRAM quality**: Defaults to `SG161222/RealVisXL_V5.0` + `madebyollin/sdxl-vae-fp16-fix` with **DPM++ 2M Karras** (25 steps, CFG `6.0`).
-- **50% less peak VRAM**: `torchao` **INT8 Weight-Only** quantization across all `nn.Linear` layers + VAE tiling & slicing drops peak VRAM from **`10.12 GB` → `5.02 GB`** with identical visual quality.
-- **No 77-token prompt truncation**: Built-in chunked dual-CLIP encoder preserves 100+ token fashion prompts (lighting, framing, fabric weave) without extra packages.
-- **Production guards**: Required fail-closed API key loaded from `.env` (`Authorization: Bearer <key>` or `X-API-Key: <key>`, verified with `hmac.compare_digest`), `--workers 1`, bounded async queue (`MAX_QUEUE_DEPTH=4`), disconnect check before GPU work, and non-blocking background startup.
+- **50% less peak VRAM (INT8 or Blackwell FP8)**: `torchao` **FP8 W8A8 + regional `torch.compile`** (default: `5.06 GB` peak VRAM, `2.16 s` solo, **`1.37 s/img`** batched, compiled during startup, any resolution) or **INT8 Weight-Only** (`SDXL_QUANTIZATION=int8_weight_only`, `SDXL_COMPILE=false`: `5.02 GB`, `2.34 s`, zero warmup).
+- **Dynamic micro-batching & non-blocking I/O**: Automatically coalesces concurrent shape-compatible requests into a single GPU UNet pass (up to `SDXL_MAX_BATCH_SIZE=4` within `SDXL_BATCH_WAIT_MS=25`), prioritizes live `/v2beta` and `/v1` traffic ahead of bulk `/batch` waves, isolates batch failures via solo fallback, and runs Pillow image encoding off the event loop.
+- **No 77-token prompt truncation**: Built-in batched dual-CLIP encoder preserves 100+ token fashion prompts (lighting, framing, fabric weave) without extra packages.
+- **Production guards**: Required fail-closed API key loaded from `.env` (`Authorization: Bearer <key>` or `X-API-Key: <key>`, verified with `hmac.compare_digest`), optional fail-loud `SDXL_REQUIRE_CUDA=true`, `--workers 1`, bounded async queue (`SDXL_MAX_QUEUE_DEPTH=16` images), disconnect check before GPU work, and non-blocking background startup.
 
 ---
 
@@ -106,11 +109,40 @@ curl -X POST http://localhost:8009/v1/generation/stable-diffusion-xl-1024-v1-0/t
   }'
 ```
 
+### Bulk Batch Example (`POST /batch`)
+
+```bash
+curl -X POST http://localhost:8009/batch \
+  -H "Authorization: Bearer change-me" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "items": [
+      {"prompt": "Tailored camel wool trench coat, Parisian autumn street editorial", "aspect_ratio": "2:3", "seed": 42},
+      {"prompt": "Emerald silk charmeuse slip gown, minimalist studio fashion editorial", "aspect_ratio": "2:3", "seed": 43}
+    ]
+  }'
+```
+
+*(Runs at lower priority than live `/v2beta` and `/v1` requests, coalesces compatible items on the GPU up to `SDXL_MAX_BATCH_SIZE`, and isolates per-item validation/inference errors. Scrape `GET /metrics` for Prometheus queue, batch-size, inference, and VRAM metrics.)*
+
 ---
 
 ## Benchmark Summary (GPU 1 — NVIDIA RTX PRO 6000 Blackwell)
 
 All rows below were measured on the **same royal-blue crochet dress prompt** (`832×1216`, `2:3`, seed `42`). Full dataset: [benchmarks/results.csv](benchmarks/results.csv).
+
+### FP8 vs. INT8 vs. BF16 & Batching (Idle GPU 1, VAE Tiling/Slicing Enabled)
+
+| Configuration | Peak VRAM | Steady Render / Amortized | Notes |
+|---|---:|---:|---|
+| BF16 + VAE Tiling | 8.42 GB | 1.85 s | Reference fidelity |
+| **FP8 W8A8 + regional `torch.compile`** *(default)* | **5.06 GB** | 2.16 s | No recompiles on new shapes; closest to BF16 (`27.9 dB`) |
+| **FP8 W8A8 + regional compile, Batch (`BS=4`)** | 5.61 GB | **1.37 s/img** (`5.46 s` / 4) | `-31%` vs INT8 WO at the same batch size |
+| **INT8 WO (ALL + Tiling)** | **5.03 GB** | 2.34 s | Best zero-warmup low-VRAM fidelity (`26.4 dB` PSNR vs BF16) |
+| FP8 WO (ALL + Tiling) | 5.04 GB | 2.51 s | Slightly slower & lower fidelity (`22.1 dB`) than INT8 WO in eager mode |
+| FP8 W8A8 PerRow + whole-UNet `torch.compile` | **5.04 GB** | **1.41 s** | Fastest solo, but not used by the server: 144 s and 363 s to compile the first two resolutions on a cold cache |
+| INT8 WO Dynamic Batch (`BS=4`) | 5.62 GB | **1.98 s/img** (`7.92 s` / 4) | `+16%` throughput; 4 concurrent `/v2beta` requests coalesce into 1 GPU pass |
+| INT8 WO Dynamic Batch (`BS=8`) | 6.81 GB | **1.96 s/img** (`15.69 s` / 8) | `+19%` throughput |
 
 ![GPU VRAM Usage Across Configurations (NVIDIA RTX PRO 6000 Blackwell)](docs/assets/benchmark_vram.jpg)
 
@@ -129,7 +161,12 @@ HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 SDXL_API_TOKEN=test-se
 HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 .venv/bin/python benchmarks/bench_long_prompt.py
 HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 .venv/bin/python benchmarks/bench_models.py
 HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 .venv/bin/python benchmarks/bench_int8.py
+HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 .venv/bin/python benchmarks/bench_fp8_vs_int8.py
 HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 .venv/bin/python benchmarks/bench_v2beta_endpoint.py
+HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 SDXL_API_TOKEN=bench-token \
+  .venv/bin/python benchmarks/bench_batching.py
+HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 SDXL_API_TOKEN=bench-token \
+  .venv/bin/python benchmarks/bench_regional_compile.py fp8   # or int8, bf16
 ```
 
 ---
@@ -143,6 +180,12 @@ HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 .venv/bin/python bench
 | `SDXL_API_TOKEN` | *(required)* | API key in `.env` required on generation endpoints via `Authorization: Bearer <key>` or `X-API-Key: <key>` (also accepts `SDXL_API_KEY` alias; server refuses startup if unset) |
 | `SDXL_DEFAULT_STEPS` | `25` | Default denoising steps (fixed for v2beta Core) |
 | `SDXL_DEFAULT_CFG` | `6.0` | Default CFG scale (fixed for v2beta Core) |
+| `SDXL_QUANTIZATION` | `fp8_w8a8` | Quantization mode: `int8_weight_only`, `fp8_weight_only`, `fp8_w8a8`, or `none` |
+| `SDXL_COMPILE` | `true` | `torch.compile` the UNet transformer blocks and warm them up before `/health` reports ready. Needed for `fp8_w8a8`; set `false` with `int8_weight_only`. Needs a C compiler (`gcc`/`g++`) at runtime |
+| `SDXL_REQUIRE_CUDA` | `false` (`true` in Docker) | Fail `/health` with `500` instead of silently falling back to CPU when no GPU is visible |
+| `SDXL_MAX_BATCH_SIZE` | `4` | Maximum images combined into a single GPU UNet pass |
+| `SDXL_BATCH_WAIT_MS` | `25` | Dynamic micro-batching collection window in ms (`0` disables extra waiting) |
+| `SDXL_MAX_QUEUE_DEPTH` | `16` | Maximum queued + active images (a request with `samples=4` counts as 4) before returning HTTP `503` |
 | `SDXL_PORT` | `8009` | Host port mapped by Docker Compose (container listens on `8009`) |
 | `CUDA_VISIBLE_DEVICES` | `1` | Host GPU index for native Python runs |
 | `LOG_LEVEL` | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |

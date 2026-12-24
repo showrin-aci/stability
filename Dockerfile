@@ -4,8 +4,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HF_HOME=/root/.cache/huggingface
 
+# g++ (which brings gcc) is needed at runtime: torch.compile builds small kernel launchers.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends curl && \
+    apt-get install -y --no-install-recommends curl g++ && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -17,13 +17,18 @@ stability-1/
 ├── docs/
 │   ├── task.md                      # Original specification & working guidelines
 │   ├── architecture.md              # Mermaid system, concurrency, and pipeline diagrams
-│   └── knowledge.md                 # This theory & engineering reference
+│   ├── knowledge.md                 # This theory & engineering reference
+│   ├── index.html                   # Interactive HTML project & benchmark guide
+│   ├── sdxl_architecture_report.tex # Publication-grade LaTeX model architecture report (TikZ)
+│   └── sdxl_architecture_report.pdf # Compiled 10-page PDF architecture report
 └── benchmarks/
     ├── results.csv                  # Master CSV with all measured experiments
     ├── bench_long_prompt.py         # Exp 1: 77-token truncated vs. chunked long prompts
     ├── bench_models.py              # Exp 2: SDXL 1.0 vs. RealVisXL V5.0 vs. Lightning
     ├── bench_int8.py                # Exp 3: BF16 vs. INT8 (W8A16 / W8A8 / torch.compile)
     ├── bench_v2beta_endpoint.py     # Exp 4: Live v2beta Core HTTP benchmark (INT8 + tiling)
+    ├── bench_fp8_vs_int8.py         # Exp 5: BF16 vs. INT8 WO vs. FP8 WO vs. FP8 W8A8 (eager & compiled)
+    ├── bench_batching.py            # Exp 6: Batch scaling (BS 1..8), parity, HTTP burst, /batch & /metrics
     ├── smoke_test.py                # End-to-end /health, auth, v2beta, and v1 verifier
     ├── logs/                        # Raw run logs (gitignored via *.log)
     └── outputs/                     # Rendered comparison JPEGs/PNGs (gitignored)
@@ -36,20 +41,22 @@ stability-1/
 ### Why imitate the Stability AI REST API?
 Instead of rewriting every AI caller in the StyleGenAI backend, `server.py` exposes the **same HTTP routes, request formats, and response shapes** as Stability AI. Pointing `STABILITY_API_HOST` at this service swaps out paid cloud inference (~\$0.03/image) for free local GPU inference (\$0 marginal API cost) with zero backend code changes.
 
-### Why we only keep 2 generation endpoints (Txt2Img)
-StyleGenAI's generation needs split cleanly by endpoint:
+### Endpoints & API Contract
+StyleGenAI's generation needs plus bulk batching and observability map cleanly by endpoint:
 
-| Endpoint | Purpose in StyleGenAI | Request Format | Response Format | Sizing & Controls |
+| Endpoint | Purpose | Request Format | Response Format | Priority & Controls |
 |---|---|---|---|---|
-| `POST /v2beta/stable-image/generate/core` | Trend images (`trends.py` → `image_generator.py`), `stability_service.py`, `production_render_service.py` | `multipart/form-data` (`prompt`, `negative_prompt`, `aspect_ratio`, `output_format`, optional `seed`) | Raw image bytes (`image/jpeg`, `png`, `webp`) | `aspect_ratio` mapped via `ASPECT_RATIOS`; steps & CFG fixed to server defaults |
-| `POST /v1/generation/{engine_id}/text-to-image` | Prompt-based concept renders (`concept_render_agent.py`) | `application/json` (`text_prompts`, `width`, `height`, `steps`, `cfg_scale`, `samples`, `seed`) | JSON `{"artifacts": [{"base64": "..."}]}` | Explicit pixel dimensions, steps, CFG, and sample count |
-| `GET /health` | Docker healthcheck & readiness probe | None (unauthenticated) | JSON (`503` loading / `200` ok / `500` error) | Exposes model, device, dtype, GPU name, and `pending` queue depth |
+| `POST /v2beta/stable-image/generate/core` | Trend images (`trends.py` → `image_generator.py`), `stability_service.py`, `production_render_service.py` | `multipart/form-data` (`prompt`, `negative_prompt`, `aspect_ratio`, `output_format`, optional `seed`) | Raw image bytes (`image/jpeg`, `png`, `webp`) | Priority `0` (interactive); `aspect_ratio` mapped via `ASPECT_RATIOS`; steps & CFG fixed to server defaults |
+| `POST /v1/generation/{engine_id}/text-to-image` | Prompt-based concept renders (`concept_render_agent.py`) | `application/json` (`text_prompts`, `width`, `height`, `steps`, `cfg_scale`, `samples`, `seed`) | JSON `{"artifacts": [{"base64": "..."}]}` | Priority `0` (interactive); explicit pixel dimensions, steps, CFG, and sample count (`1–4`) |
+| `POST /batch` | Bulk / catalog multi-prompt generation | `application/json` (`items`: up to 32 prompts with per-item sizing/seed/format) | JSON `{"total", "succeeded", "failed", "elapsed_ms", "results": [...]}` | Priority `1` (bulk, submitted in waves of `SDXL_MAX_BATCH_SIZE`); upfront validation & per-item error isolation |
+| `GET /health` | Docker healthcheck & readiness probe | None (unauthenticated) | JSON (`503` loading / `200` ok / `500` error) | Exposes model, device, dtype, quantization, compile flag, GPU name, queue depths, and VRAM |
+| `GET /metrics` | Prometheus scraping | None (unauthenticated) | Prometheus text exposition (`0.0.4`) | Request counters, batch counters, queue/infer/encode histograms, pending gauges, and GPU VRAM |
 
 Because we do not edit images with Stability, we intentionally omit `img2img` and `masking` (no `Img2Img`/`Inpaint` pipelines, no `image_strength` inversion, no mask handling).
 
 ### Authentication & Timing Attacks
-- When `SDXL_API_TOKEN` is set, every generation endpoint requires `Authorization: Bearer <token>`. When empty, auth is disabled for local testing.
-- `/health` is **always unauthenticated** so container orchestrators and healthchecks can probe it without secrets.
+- `SDXL_API_TOKEN` (or `SDXL_API_KEY` alias) is **required fail-closed**: `server.py` refuses to start if it is unset, and every generation endpoint (`/v2beta/...`, `/v1/...`, `/batch`) requires `Authorization: Bearer <token>` or `X-API-Key: <token>`.
+- `/health` and `/metrics` are **always unauthenticated** so container orchestrators, healthchecks, and Prometheus can probe them without secrets.
 - **Why `hmac.compare_digest(a, b)` instead of `a == b`?** Normal string equality exits on the *first* mismatched byte, so comparing tokens leaks how many prefix characters matched via microsecond timing differences (a **timing side-channel attack**). `hmac.compare_digest` always checks every byte in constant time.
 
 ---
@@ -138,6 +145,27 @@ All SDXL checkpoints share the exact same architecture (~2.6B UNet + two CLIP en
 - **Step-Distilled (`SG161222/RealVisXL_V5.0_Lightning`)**: Distilled to 4–6 steps (~4× faster, ~0.55 s), trading away some lighting coherence and fine detail, and requiring low CFG (`1.5–2.0`).
 - **SDXL's architectural ceiling**: Even with long-prompt chunking, CLIP + UNet struggles with intricate multi-part spatial constraints (e.g., open *symmetrical side waist cut-outs* tended to render as a horizontal sheer midriff band across all 3 SDXL checkpoints). Larger DiT + T5 architectures (FLUX / SD 3.5) follow complex spatial garment specs better, at ~2.5× the VRAM (~22–26 GB).
 
+### 2.7 Exact Parameter Breakdown & Measured Forward-Pass FLOPs (`RealVisXL V5.0`)
+Detailed layer-by-layer tensor dimensions and standalone U-Net diagrams are documented in [sdxl_architecture_report.pdf](sdxl_architecture_report.pdf) ([source](sdxl_architecture_report.tex)). Measured directly from `SG161222/RealVisXL_V5.0` + `madebyollin/sdxl-vae-fp16-fix` via PyTorch's `FlopCounterMode` (1 MAC = 2 FLOPs, batch size $B=1$, 1 prompt chunk = 77 tokens):
+
+| Module | Active Parameters | Share | FLOPs (`832×1216`, `2:3`) | FLOPs (`1024×1024`, `1:1`) | Notes |
+|---|---:|---:|---:|---:|---|
+| Text Encoder 1 (`CLIP ViT-L/14`) | 123,060,480 | 3.58% | 0.027 T (pos+neg) | 0.027 T (pos+neg) | 12 layers, $d=768$, 12 heads |
+| Text Encoder 2 (`OpenCLIP ViT-bigG/14`) | 694,659,840 | 20.22% | 0.196 T (pos+neg) | 0.196 T (pos+neg) | 32 layers, $d=1280$, 20 heads + pooled proj |
+| Denoising U-Net (`1 pass`, `BS=1`, no CFG) | 2,567,463,684 | 74.75% | 6.500 T / pass | 6.761 T / pass | 3 levels `[320, 640, 1280]`, 70 Transformer blocks, 9 skips |
+| Denoising U-Net (`25 steps`, `BS=2` CFG) | — | — | **325.000 T (96.9%)** | **338.050 T (96.9%)** | Cond + uncond doubled each step |
+| VAE Decoder + `post_quant_conv` | 49,490,199 | 1.44% | 10.084 T (3.0%) | 10.470 T (3.0%) | Full VAE is 83.65M; encoder unused in txt2img |
+| **Total Active Inference** | **3,434,674,203** | **100.0%** | **335.306 TFLOPs** | **348.742 TFLOPs** | Linear in batch size $B$ (`BS=4` ≈ 1,341 TFLOPs) |
+
+**Achieved effective compute on RTX PRO 6000 Blackwell (`832×1216`, `335.3 TFLOPs`):**
+- `INT8 Weight-Only` solo (`2.34 s`): **143 TFLOP/s**
+- `INT8 Weight-Only` batched `BS=4` (`1.98 s/img`): **169 TFLOP/s**
+- `BF16` + VAE tiling (`1.85 s`): **181 TFLOP/s**
+- **`FP8 W8A8 PerRow + whole-UNet torch.compile` (`1.41 s`)**: **238 TFLOP/s**
+- **`FP8 W8A8 + regional compile` (default), batched `BS=4` (`1.37 s/img`)**: **246 TFLOP/s**
+
+Because a single SDXL image already performs ~335 trillion FLOPs (~97% inside the UNet), PyTorch already saturates the GPU at `BS=1–4`—unlike sub-millisecond vision detectors (e.g., SCRFD/ArcFace at ~1–2 ms) that are launch-bound unless packed into C++ batches of 32–64.
+
 ---
 
 ## 3. GPU Hardware, Precision & Performance Engineering
@@ -167,9 +195,9 @@ Right now our downloaded SDXL weights are stored in `fp16` (2 bytes/parameter) a
 | **Setup Complexity** | Minimal (built into `diffusers`) | Medium (`torchao` + `torch.compile` warmup, or TensorRT) | High (calibration dataset + SmoothQuant/TensorRT) |
 
 #### Critical Rules When Quantizing Diffusion Models
-1. **Only quantize the UNet (never the VAE)**:
+1. **The UNet is where quantization pays off; keep the VAE's `Conv2d` layers unquantized**:
    - The **UNet** is ~80% of VRAM and ~95% of inference time — it's where quantization actually pays off.
-   - **Never quantize the VAE (`AutoencoderKL`)** to FP8/INT8: it is tiny (~170 MB), runs only once per image, and quantizing it causes visible color banding, washed-out skin tones, and blurred crochet/eyelet textures.
+   - **Never quantize the VAE's `nn.Conv2d` layers** to FP8/INT8: the VAE is tiny (~170 MB), runs once per image, and quantizing its convolutions causes color banding, washed-out skin tones and blurred crochet/eyelet textures. `server.py` does call `quantize_` on the VAE, which is safe because `torchao` only converts `nn.Linear` and the VAE is almost entirely `Conv2d`.
    - **CLIP text encoders** run once (< 20 ms); quantizing them saves ~0.8 GB VRAM with almost zero speedup and can degrade prompt adherence.
 2. **Weight-only quantization ≠ faster**:
    - A very common mistake is loading a model in INT8/FP8 via `bitsandbytes` expecting a 2× speedup. **Weight-only** quantization only shrinks VRAM — during each matmul, the GPU must unpack 8-bit weights back to `bf16`/`fp16` before multiplying, which often makes SDXL **slower** than native `bf16` on fast GPUs.
@@ -178,12 +206,11 @@ Right now our downloaded SDXL weights are stored in `fp16` (2 bytes/parameter) a
    - Diffusion UNets have wide activation ranges across denoising timesteps. Because FP8 (`E4M3`) keeps a 4-bit exponent, it represents both tiny and large numbers accurately without needing an offline calibration dataset.
    - INT8 uses rigid uniform steps, so getting good visual quality requires calibration (e.g., SmoothQuant / PTQ) to tame outlier channels.
 
-#### Final Low-VRAM Choice in `server.py`
-Because our deployment priority order is **1. Free (commercial) → 2. Less VRAM → 3. Quality → 4. Generation Time**, `server.py` enables **INT8 Weight-Only (`torchao`)** across all `nn.Linear` layers (UNet, both CLIP encoders, VAE) **plus** `pipe.vae.enable_tiling()` and `pipe.vae.enable_slicing()`:
-- Cuts model VRAM from `7.81 GB` → **`4.41 GB`** and peak VRAM from `10.12 GB` → **`5.02 GB`** (**50.4% less VRAM**, fitting even on an 8 GB GPU).
-- Keeps visual quality indistinguishable from full `bfloat16` (because `torchao` leaves VAE `nn.Conv2d` layers untouched and tiled decoding introduces zero visible seams).
-- Runs end-to-end over HTTP in **`2.36 s`** steady-state — only `+0.26 s` slower than `bfloat16` (`2.10 s`) and ~25× faster than StyleGenAI's 60 s timeout.
-- *(Note: If you later adopt larger 20–30 GB DiT models like `FLUX.2` or `SD 3.5 Large`, native Blackwell **FP8 (`E4M3` W8A8)** + `torch.compile` becomes the better speed+VRAM option.)*
+#### Quantization Options in `server.py` (`INT8 Weight-Only` vs. `FP8 W8A8 + torch.compile`)
+`server.py` exposes `SDXL_QUANTIZATION` (`int8_weight_only`, `fp8_weight_only`, `fp8_w8a8`, `none`) and `SDXL_COMPILE` (`false` / `true`) alongside `vae.enable_tiling()` and `vae.enable_slicing()`:
+- **Fallback without FP8 Tensor Cores or a C compiler (`SDXL_QUANTIZATION=int8_weight_only`, `SDXL_COMPILE=false`)**: Cuts model VRAM from `7.81 GB` → **`4.43 GB`** and peak VRAM from `10.12 GB` → **`5.02 GB`** (**50.4% less VRAM**, not measured on an 8 GB card: below 11 GB total VRAM the server switches to CPU offload, which is slower), zero warmup, close to BF16 (`PSNR 26.4 dB`), at **`2.34 s`** steady-state.
+- **Default (`SDXL_QUANTIZATION=fp8_w8a8`, `SDXL_COMPILE=true`)**: Applies `Float8DynamicActivationFloat8WeightConfig` (`PerRow`, with `set_inductor_config=False` to avoid slow `max_autotune` stalls) to the Linear layers inside the UNet transformer blocks, plus `Float8WeightOnlyConfig` on CLIP & VAE, then compiles those blocks (Section 3.6). Measured: **`2.16 s`** solo, **`1.37 s/img`** at `BS=4`, **`5.06 GB`** peak VRAM, `PSNR 27.9 dB` vs BF16 (Experiment 7).
+- **Why `torchao` INT8 cannot export directly to ONNX/TensorRT**: `torchao` replaces `nn.Linear` weights with custom PyTorch `AffineQuantizedTensor` subclasses that `torch.onnx.export` cannot serialize. Using ONNX + TensorRT for INT8/FP8 requires exporting the FP16/BF16 UNet to ONNX and quantizing/compiling via NVIDIA ModelOpt (`QDQ`) + `trtexec` with dynamic shape profiles for all 9 aspect ratios. Because pure PyTorch `FP8 W8A8` with regional compile already runs every aspect ratio at about `2.2 s` solo and `1.37 s/img` batched in `~5 GB`, ONNX/TensorRT is unnecessary unless squeezing the last ~10–15% at fixed resolutions.
 
 ### 3.3 Blackwell (`sm_120`) & CUDA 12.8
 The `3x` server has **3× NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB VRAM each)**. Blackwell is compute capability `sm_120`, which requires **CUDA 12.8+ (`cu128`)** wheels (PyTorch 2.7+). Older `cu124` PyTorch builds lack `sm_120` kernels and crash at runtime.
@@ -204,10 +231,44 @@ The `3x` server has **3× NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB VR
 - **Why `CUDA_VISIBLE_DEVICES=1` instead of hardcoding `cuda:1`?** Setting `CUDA_VISIBLE_DEVICES=1` in the environment exposes only physical GPU 1 to the process, mapped as logical `cuda:0` (`"cuda"`). Python stays portable across single-GPU and multi-GPU machines.
 - **Shared cache gotcha on `3x` server**: The host environment sets `HF_HOME=/office/shared_cache/.cache/huggingface`, whose `token` file is unreadable by other users (`PermissionError`). Setting `HF_HOME="$HOME/.cache/huggingface"` keeps downloads and cache cleanly under your own user.
 
-### 3.6 Compilers & Serving Runtimes: OpenAI Triton vs. TensorRT vs. NVIDIA Triton
-- **OpenAI Triton** *(installed automatically with PyTorch as `triton`)*: A GPU kernel compiler used under the hood by `torch.compile` to fuse multiple small PyTorch ops into a single custom GPU kernel (fewer kernel launches and VRAM round-trips → ~15% speedup on `RealVisXL V5.0`: `2.10 s` → `1.79 s`).
-- **NVIDIA TensorRT**: Ahead-of-time C++ inference compiler that exports models into hardware-specific `.engine` binaries tuned for a specific GPU (`sm_120`) and image shape. Fastest possible BF16/FP8/INT8 execution, at the cost of heavier build/maintenance complexity.
-- **NVIDIA Triton Inference Server** *(different tool from OpenAI Triton)*: A C++ multi-model serving platform over KServe v2 HTTP/gRPC with dynamic batching and multi-GPU scheduling. **Not used here**: Triton does not speak Stability AI's REST API (you would still need a FastAPI gateway in front of it), and a single `server.py` on GPU 1 already delivers ~1,600 images/hour (`2.10 s`/image). Only worth revisiting if hosting 5+ distinct GPU models under heavy burst concurrency.
+### 3.6 Dynamic Shapes, `torch.compile` Warmup & Aspect-Ratio Bucketing
+
+#### What "Dynamic Shapes" Mean in SDXL
+Every UNet forward pass receives two tensors whose dimensions vary between requests:
+- **Latent tensor**: `[2 × B, 4, H/8, W/8]` (the `2×` is CFG cond + uncond)
+- **Text context tensor**: `[2 × B, 77 × N, 2048]`
+
+Three user-driven axes change tensor shapes dynamically:
+1. **Prompt length (`77 × N`)**: Short prompt (≤75 tokens → `77`), medium (76–150 → `154`), long (151–225 → `231`).
+2. **Resolution / aspect ratio (`H/8, W/8`)**: `2:3` (`152×104`), `1:1` (`128×128`), `16:9` (`96×168`), plus arbitrary `/v1` sizes (`512–1536`).
+3. **Batch size (`B`)**: Solo (`B=1` → UNet `2`) vs. coalesced burst (`B=4` → UNet `8`).
+
+#### Is `torch.compile` Warmup Per Generation or Universal?
+- **Not per generation**: Once compiled for a given shape, every subsequent generation with that shape runs immediately at **`1.41 s`** (zero warmup) for the lifetime of the server.
+- **Not universal across arbitrary shapes**: With static `torch.compile`, each unseen `(B, H/8, W/8, 77×N)` tuple triggers a one-time compile (~15–20 s with warm disk cache, ~1–2 min cold).
+- **Why changing aspect ratios hurts `FP8 W8A8` specifically**: FP8 itself does *not* care about aspect ratios, **but `FP8 W8A8` requires `torch.compile` to be fast** (`1.41 s` compiled vs. `5.80 s` eager, 2.5× slower than INT8 WO). PyTorch's default `torch._dynamo.config.cache_size_limit` is **`8`**: once a server sees >8 distinct shapes across resolutions/batch sizes/chunks, PyTorch stops compiling and **silently falls back to `5.80 s` eager FP8**. *(Measured later with whole-UNet compile on PyTorch 2.11: after the second resolution compiled, the third (`1344×768`) ran without another compile, so PyTorch can generalize resolution by itself. New batch sizes and prompt lengths were not measured that way.)*
+- **Contrast with `INT8 Weight-Only` (`SDXL_COMPILE=false`)**: Runs in eager mode at `2.34 s` on every shape with **0 s** compile warmup and **zero fallback risk**.
+
+#### The Fix in `server.py`: Regional Compile
+`pipe.unet.compile_repeated_blocks(dynamic=True)` compiles only the 70 `BasicTransformerBlock`s, where all the FP8 W8A8 layers are:
+1. **Two graphs instead of one per shape**: the blocks come in two widths (640 and 1280) and share compiled code. Batch size, resolution and prompt chunks stay symbolic, so new shapes do not recompile and `/v1` can keep accepting any multiple of 64. No bucket snapping or resizing is needed.
+2. **Only compiled layers are quantized to W8A8**: `proj_in`/`proj_out` sit outside the blocks, and eager W8A8 is slow, so `_unet_large_linear_filter` leaves them in BF16.
+3. **Warm-up before ready**: `_warm_up_compiled_unet` runs two 1-step passes (one with CFG, one at `cfg_scale=1.0`, which runs the UNet at batch 1) before `/health` returns `200`, so no user waits for a compile.
+4. **A C compiler is required at runtime**: `torch.compile` builds small kernel launchers, so the Docker image installs `g++`. Without it the model fails to load.
+
+The trade-off is solo latency: `2.16 s` instead of the `1.41 s` of a whole-UNet compile (Experiment 7). An earlier proposal, **not implemented**, was to keep whole-UNet compile and snap every request to a fixed set of aspect-ratio buckets, resizing afterwards; it needs minutes of compilation per graph on a cold cache.
+
+### 3.7 Compilers, ONNX & Serving Runtimes: OpenAI Triton vs. ONNX/TensorRT vs. NVIDIA Triton
+- **OpenAI Triton** *(bundled with PyTorch as `triton`)*: GPU kernel compiler used under the hood by `torch.compile` to fuse PyTorch ops and FP8 activation quantization into single Blackwell Tensor Core kernels (`1.41 s` FP8 W8A8, `1.79 s` BF16).
+- **ONNX + ONNX Runtime (`CUDAExecutionProvider`) — Not recommended for SDXL**:
+  - Offers **no speedup** over PyTorch `FP8 W8A8 + torch.compile` (`1.41 s`).
+  - Requires exporting 4 separate ONNX graphs (with `>2 GB` external UNet weights), loses Diffusers' built-in VAE tiling/slicing and 1-line model swaps, and cannot export `torchao` INT8/FP8 subclasses directly.
+  - On a shared GPU, ORT's `BFCAllocator` adds a **second independent CUDA caching allocator** competing with PyTorch/TensorRT allocators, increasing cross-model OOM risk.
+- **ONNX → NVIDIA TensorRT (`.engine`) — High cost for small gain on SDXL**:
+  - Even with 8 fixed aspect ratios, SDXL's latent grid spans `H/8 ∈ [80, 168]` and `W/8 ∈ [96, 192]`. Using **1 wide dynamic profile** reserves TensorRT activation workspace for the worst-case bounding box (`168×192` = `1344×1536`, **2× more pixels than any real 1 MP SDXL image**), wasting shared VRAM; using **8 separate optimization profiles** requires 15–45 min builds per checkpoint/LoRA change and explicit profile management.
+  - Out-of-range shapes (e.g., a 3-chunk `231`-token prompt) cause hard runtime errors; VAE tiling, 75-token CLIP chunking, and the 25-step DPM++ 2M Karras loop still require Python anyway.
+  - `.engine` binaries are locked to one exact GPU (`sm_120`) and TensorRT version, for only ~`0.15–0.30 s` speedup over `1.41 s` PyTorch FP8 (`~1.1–1.25 s`). *(Note: If TensorRT is ever used, **FP8 beats INT8** inside TensorRT as well, because FP8 needs minimal calibration while INT8 needs SmoothQuant/PTQ across timesteps to avoid texture degradation.)*
+- **NVIDIA Triton Inference Server** *(different tool from OpenAI Triton)*: A C++ multi-model serving platform over KServe v2 gRPC/HTTP with priority queues, dynamic batching, and explicit model load/unload. Overkill for a standalone 1-model server, **but the right unified GPU coordinator when co-locating SDXL with FluxRT, Live VTON, and Fashion VTON on the same GPU** (see Section 7).
 
 ---
 
@@ -216,21 +277,25 @@ The `3x` server has **3× NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB VR
 ### 4.1 Why `--workers 1` is Mandatory
 Each uvicorn worker is a separate OS process. Running `--workers 4` would load **4 separate copies** of SDXL into VRAM (4× startup time, 4× VRAM). For GPU inference, always run `--workers 1` per GPU.
 
-### 4.2 Event Loop vs. Worker Threads
+### 4.2 Event Loop, Worker Threads & Off-Loop Encoding
 FastAPI runs on Python's single-threaded `asyncio` event loop:
-- **Never block the event loop**: Calling `state.pipe(...)` directly inside an `async def` blocks the entire server — `/health` freezes until generation finishes, causing Docker/load-balancer healthchecks to fail.
+- **Never block the event loop**: Calling `state.pipe(...)` or CPU-heavy Pillow PNG encoding directly inside an `async def` stalls `/health`, `/metrics`, and incoming requests.
 - **Our pattern**:
-  - `lifespan` starts `_load_pipeline()` via `asyncio.create_task(asyncio.to_thread(_load_pipeline))` and `yield`s immediately. Port `8009` opens right away, `/health` genuinely reports `503 {"status": "loading"}` while loading, and flips to `200 {"status": "ok"}` once ready.
-  - Every generation runs `_infer_sync(...)` inside `await asyncio.to_thread(...)`, keeping the event loop completely responsive to `/health` and incoming requests.
+  - `lifespan` starts `batch_scheduler.start()` and `_load_pipeline()` via `asyncio.create_task(asyncio.to_thread(_load_pipeline))` and `yield`s immediately. Port `8009` opens right away, `/health` genuinely reports `503 {"status": "loading"}` while loading, and flips to `200 {"status": "ok"}` once ready (or `500` if `SDXL_REQUIRE_CUDA=true` and no GPU is visible).
+  - GPU inference (`_infer_batch_sync`) runs inside `await asyncio.to_thread(...)`.
+  - Pillow JPEG/PNG/WebP encoding (`_encode_image_async`) **also** runs inside `await asyncio.to_thread(...)` *after* the GPU batch finishes, so CPU encoding overlaps with the next GPU batch and never stalls the event loop.
 
-### 4.3 Two-Layer Locking (`queue_lock` + `gpu_lock`) & Timeout Protection
-StyleGenAI's HTTP clients enforce a **60-second timeout** and rotate/retry on failure. To prevent timeout pileups and GPU crashes:
+### 4.3 Priority Dynamic Micro-Batching (`_BatchScheduler`), Error Isolation & Backpressure
+StyleGenAI's HTTP clients enforce a **60-second timeout** and rotate/retry on failure. To maximize throughput without risking timeout pileups or cross-request failures:
 
-1. **Bounded queue (`MAX_QUEUE_DEPTH = 4`)**: If 4 requests are already active/waiting, a 5th gets an immediate `503` instead of stalling past 60 s.
-2. **`queue_lock = asyncio.Lock()`**: Queues waiting requests *asynchronously* on the event loop without parking OS threads.
-3. **Disconnect check (`await request.is_disconnected()`)**: Executed immediately after a request reaches the front of `queue_lock` and *before* touching the GPU. If StyleGenAI already timed out while waiting, the server skips the work (returning `499`) instead of wasting GPU time on an abandoned request.
-4. **`gpu_lock = threading.Lock()`**: Wraps the actual `state.pipe(...)` call inside `_infer_sync` to guarantee strict mutual exclusion (diffusers pipelines mutate internal scheduler state and are not thread-safe).
-5. **Single API key in StyleGenAI**: Set only `STABILITYAI_API_KEY_1` (not 20 keys) when targeting a self-hosted server so a single slow request doesn't trigger 20 immediate retries.
+1. **Bounded queue (`SDXL_MAX_QUEUE_DEPTH = 16`)**: Counted in **images**, so a request with `samples=4` takes 4 slots. If it would push active + waiting images past 16, it gets an immediate `503` instead of stalling past 60 s. An idle server always accepts one request. Slots are reserved before the first `await`, so a burst cannot slip past the limit.
+2. **Two priority lanes**: Interactive Stability routes (`/v2beta`, `/v1`) run at priority `0`; bulk `POST /batch` requests run at priority `1` in waves of up to `SDXL_MAX_BATCH_SIZE` images, yielding between waves so bulk jobs never starve live StyleGenAI traffic.
+3. **Shape-compatible dynamic micro-batching**: `_BatchScheduler` pops the highest-priority live job and coalesces compatible queued jobs matching `(width, height, steps, cfg_scale, num_chunks)` up to `SDXL_MAX_BATCH_SIZE` (default `4`) within `SDXL_BATCH_WAIT_MS` (default `25 ms`). Including `num_chunks` in the shape key keeps batched CLIP embeddings identical in length to solo runs, and each sample receives its own `torch.Generator` seeded with `seed + i`, in solo and batched runs alike.
+4. **Disconnect checks (`await request.is_disconnected()`)**: Checked both when draining the queue and immediately before starting GPU work; abandoned requests return `499` and consume zero GPU time.
+5. **Batch error isolation**: Inputs are validated before enqueueing. If a multi-item GPU batch fails (e.g., OOM), the scheduler clears CUDA cache and retries each job individually so one bad request never fails other callers in the same batch.
+6. **`gpu_lock = threading.Lock()`**: Guarantees strict mutual exclusion around `state.pipe(...)` (diffusers schedulers mutate internal state and are not thread-safe).
+7. **Horizontal multi-GPU scaling**: Because a single SDXL instance saturates one GPU cleanly at ~`5 GB` VRAM, scaling past 1 GPU is done by running 1 container per GPU (`device_ids: ["0"]`, `["1"]`, `["2"]`) behind nginx for linear 3× throughput without code complexity.
+8. **Single API key in StyleGenAI**: Set only `STABILITYAI_API_KEY_1` (not 20 keys) when targeting a self-hosted server so a single slow request doesn't trigger 20 immediate retries.
 
 ---
 
@@ -276,11 +341,52 @@ Script: [benchmarks/bench_v2beta_endpoint.py](../benchmarks/bench_v2beta_endpoin
 - **End-to-end HTTP render** (`POST /v2beta/stable-image/generate/core`, `832×1216`, 25 steps, CFG `6.0`, seed `42`): `2.83 s` first run / **`2.36 s` steady-state** (only +0.26 s over full BF16)
 - **Visual quality**: Indistinguishable from full BF16 (`bench_bf16_base.jpg`), with zero VAE tiling seams.
 
+### Experiment 5: FP8 vs. INT8 vs. BF16 (`RealVisXL V5.0` + VAE Tiling/Slicing, Idle GPU 1)
+Script: [benchmarks/bench_fp8_vs_int8.py](../benchmarks/bench_fp8_vs_int8.py) · Log: [benchmarks/logs/bench_fp8_vs_int8.log](../benchmarks/logs/bench_fp8_vs_int8.log)
+
+| Configuration | Quantize Time | Model VRAM | Peak VRAM | 1st Render | Steady Render | MAE vs BF16 | PSNR vs BF16 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BF16 + VAE Tiling | — | 7.81 GB | 8.42 GB | 2.29 s | 1.85 s | 0.00 | ∞ |
+| **INT8 WO (ALL + Tiling)** | 0.43 s | 4.43 GB | **5.03 GB** | 2.35 s | 2.34 s | **5.82** | **26.4 dB** |
+| FP8 WO (ALL + Tiling) | 0.30 s | 4.44 GB | 5.04 GB | 2.52 s | 2.51 s | 9.96 | 22.1 dB |
+| FP8 W8A8 PerRow (eager) | 0.33 s | 4.43 GB | 5.04 GB | 5.82 s | 5.80 s | 13.16 | 19.9 dB |
+| **FP8 W8A8 PerRow + `torch.compile`** | 0.32 s | **4.43 GB** | **5.04 GB** | 17.67 s *(warm cache)* | **1.41 s** | 12.99 | 20.1 dB |
+
+- **Takeaway**: In eager mode, **INT8 Weight-Only** beats FP8 on both speed (`2.34 s` vs `2.51 s`) and BF16 fidelity (`26.4 dB` vs `22.1 dB`). With `torch.compile` (`set_inductor_config=False`), **FP8 W8A8 PerRow** activates Blackwell's native FP8 Tensor Cores and drops latency to **`1.41 s`** (**-40% vs INT8 WO**, **-24% vs BF16**) at the same **`5.04 GB`** peak VRAM.
+
+### Experiment 6: Dynamic Batching Throughput, VRAM & Parity (`INT8 WO + VAE Tiling`)
+Script: [benchmarks/bench_batching.py](../benchmarks/bench_batching.py) · Log: [benchmarks/logs/bench_batching.log](../benchmarks/logs/bench_batching.log)
+
+| Batch Size | Wall Time | Amortized `s/img` | Throughput | Peak VRAM | Parity vs Solo (`seed=42`) |
+|---:|---:|---:|---:|---:|---|
+| 1 | 2.33 s | 2.33 s | 0.43 img/s | 5.02 GB | reference |
+| 2 | 4.05 s | 2.02 s | 0.49 img/s (+14%) | 5.03 GB | MAE 6.87, 26.2 dB |
+| **4** | 7.92 s | **1.98 s** | **0.50 img/s (+16%)** | **5.62 GB** | MAE 6.64, 26.5 dB |
+| 8 | 15.69 s | 1.96 s | 0.51 img/s (+19%) | 6.81 GB | MAE 3.68, 30.5 dB |
+
+- **Live HTTP burst (4 parallel `/v2beta` requests)**: Automatically coalesced into 1 GPU batch of 4 (`queue_ms=0–2 ms`, `7.99 s` wall = `2.00 s/img`).
+- **`POST /batch` (3 valid + 1 invalid prompt)**: Upfront validation isolated the empty prompt error and ran the 3 valid prompts in 1 GPU batch (`6.24 s`, `succeeded=3, failed=1`).
+- **Why +16–19% rather than 2–4×?** Unlike tiny sub-millisecond detectors (which are launch/memory-bound at batch 1), SDXL's 2.6B UNet at `832×1216` is already compute-bound at batch 1; batching still yields +16–19% throughput with modest VRAM growth (`5.02 → 5.62 GB` at BS=4).
+
+### Experiment 7: Deployed FP8 (`FP8 W8A8 PerRow + Regional torch.compile`) vs. INT8 WO vs. BF16
+Script: [benchmarks/bench_regional_compile.py](../benchmarks/bench_regional_compile.py). Loads the model through `server.py`; same prompt, seed `42`, `832×1216`, idle GPU, VAE tiling on.
+
+| Configuration | Load + warm-up | BS=1 | BS=2 | BS=4 | BS=8 | Peak VRAM (BS=1 / BS=4) | PSNR vs BF16 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **FP8 W8A8 + regional compile** *(default)* | 18.3 s *(warm kernel cache)* | 2.16 s | 2.88 s | **5.46 s (1.37 s/img)** | 11.05 s | **5.06 / 5.61 GB** | **27.9 dB** |
+| INT8 WO | 8.8 s | 2.33 s | 4.13 s | 7.93 s (1.98 s/img) | 15.74 s | 5.02 / 5.62 GB | 26.4 dB |
+| BF16 | 8.3 s | **1.84 s** | 3.38 s | 6.32 s (1.58 s/img) | 12.79 s | 8.42 / 9.03 GB | reference |
+
+- **vs. INT8 WO**: 7% faster solo, **31% faster at BS=4**, same VRAM, and closer to BF16.
+- **Zero recompiles** after warm-up across `1:1`, `16:9`, `21:9`, `9:21`, `960×1088`, `512×512`, batch 1–8, 1–3 prompt chunks and `cfg_scale` 0–6.
+- **Solo is not GPU-bound**: `512×512` takes 2.01 s against 2.16 s for `832×1216`, so most of the solo time is Python and kernel-launch overhead of the uncompiled outer UNet. That is why batching gains +58% here but only +16% with INT8, and why BF16 is still faster for a single image.
+- **Whole-UNet compile** (Experiment 5) reaches `1.41 s` solo, but with a cold cache the first resolution took 144 s and the second 363 s to compile, and one `dynamic=True` whole-UNet graph had not finished after about 9 minutes. Regional compile took about 15 s cold.
+
 ### Broader Open-Weight Model Ranking (Priority: 1. Free → 2. Less VRAM → 3. Quality → 4. Speed)
 
 | Rank | Model | 1. Free Commercial | 2. Peak VRAM | 3. Quality | 4. Gen Time |
 |---|---|---|---:|---|---:|
-| **#1 Winner** | **`SG161222/RealVisXL_V5.0` (`INT8 Weight-Only + VAE tiling`)** *(deployed)* | Open RAIL++-M (\$0) | **5.02 GB** *(measured)* | High (crisp fabric, natural lighting, chunked long prompts) | **2.36 s** *(measured)* |
+| **#1 Winner** | **`SG161222/RealVisXL_V5.0` (`FP8 W8A8 + regional compile + VAE tiling`)** *(deployed)* | Open RAIL++-M (\$0) | **5.06 GB** *(measured)* | High (crisp fabric, natural lighting, chunked long prompts) | **2.16 s**, `1.37 s/img` batched *(measured)* |
 | **#2** | **`FLUX.2 [klein]` (4B)** / **`Tongyi-MAI/Z-Image-Turbo`** | Apache 2.0 (\$0) | ~12–16 GB BF16 (~8–10 GB INT8) | Very High (better complex garment cut-outs & native long prompts) | ~1–2 s |
 | **#3** | **`SG161222/RealVisXL_V5.0_Lightning` (`INT8 + tiling`)** | Open RAIL++-M (\$0) | ~5.0 GB | Medium-High (flatter lighting, minor halos) | ~0.6–0.7 s |
 | *Eliminated* | `FLUX.2 [dev]` / `FLUX.1 [dev]` | Non-commercial | ~24–32 GB | Highest raw realism | ~4–7 s |
@@ -308,3 +414,63 @@ Files: [Dockerfile](../Dockerfile), [docker-compose.yml](../docker-compose.yml),
   docker compose up -d --build
   curl -fsS http://localhost:8009/health
   ```
+
+---
+
+## 7. Multi-Model Shared-VRAM Architecture (Triton + FluxRT + VTON + SDXL)
+
+When deploying SDXL alongside **FluxRT**, **Live VTON**, and **Fashion VTON** in the **same GPU VRAM** (e.g., a shared 96 GB RTX PRO 6000 Blackwell), cutting SDXL to **`~5.02–5.04 GB`** peak VRAM leaves ~90 GB for the other models—but introduces two system-level hazards: **CUDA allocator hoarding (cross-model OOMs)** and **SM compute contention (tail-latency spikes on real-time Live VTON / FluxRT)**.
+
+### 7.1 Recommended Multi-Model Serving Blueprint
+Use **NVIDIA Triton's multi-backend repository**—do **not** force SDXL into ONNX or TensorRT just because FluxRT uses TensorRT:
+
+```text
+StyleGenAI (/v2beta, /v1, /batch) ──► Thin FastAPI Adapter (CPU: auth, form/JSON, Pillow encode)
+                                                    │ gRPC
+                                                    ▼
+                    ┌────────────────────────────────────────────────────────┐
+                    │         NVIDIA Triton Inference Server (Blackwell)     │
+                    │  • Priority Queueing: Live VTON / FluxRT > SDXL live   │
+                    │                       > Fashion VTON / SDXL /batch     │
+                    │  • Explicit Model Control (load/unload if VRAM tight)  │
+                    │  • Unified Prometheus /metrics + /v2/health/ready      │
+                    ├──────────────────┬──────────────────┬──────────────────┤
+                    │ flux_rt          │ live_vton &      │ sdxl_realvis     │
+                    │ (TensorRT        │ fashion_vton     │ (Python Backend: │
+                    │  backend)        │ (TRT / Python)   │  PyTorch + FP8   │
+                    │                  │                  │  or INT8, ~5 GB) │
+                    └──────────────────┴──────────────────┴──────────────────┘
+```
+
+### 7.2 Shared-VRAM & Compute Contention Safeguards
+1. **Prevent PyTorch allocator hoarding**: Set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in every PyTorch service and enforce per-model VRAM ceilings (`torch.cuda.set_per_process_memory_fraction`, e.g., `~7.5 GB` cap for SDXL on 96 GB). Always leave **10–15% (~10–14 GB) free VRAM headroom** for per-process CUDA contexts (`~0.5–1.0 GB` each), TensorRT workspaces, and simultaneous activation spikes.
+2. **Protect real-time p99 latency on Live VTON & FluxRT**: During live benchmarks on GPU 1, a competing 100%-util GPU workload slowed SDXL **2.3×** (`2.34 s → 5.41 s`, `1.85 s → 4.42 s`). Mitigate contention by:
+   - Using **Triton priority queues** so real-time Live VTON / FluxRT preempts SDXL `/batch` and Fashion VTON.
+   - Keeping **`SDXL_MAX_BATCH_SIZE=2`** when tightly co-located (`5.03 GB` peak — only `+0.01 GB` over solo, +14% throughput, and `~4 s` GPU hold time instead of `7.9–15.7 s`).
+   - Using the default **`FP8 W8A8 + regional compile`**: at `BS=2` it holds the GPU for `2.88 s` against `4.13 s` for `INT8 WO`.
+   - Using **NVIDIA MPS** (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`) if running separate containers on the same GPU, or placing real-time models (FluxRT + Live VTON) on separate GPUs from batch models (SDXL + Fashion VTON) across the 3-GPU host.
+
+### 7.3 Final Design Decision Matrix: What Wins vs. What Breaks
+
+| Choice | Verdict | Why / What Breaks |
+|---|---|---|
+| **Thin FastAPI → Triton (Python Backend) + `FP8 W8A8 PerRow + regional torch.compile` + VAE tiling** | **★ Best Production Choice** | **`2.16 s`** solo, **`1.37 s/img`** at `BS=4`, **`5.06 GB`** peak VRAM, no stalls after the startup warm-up, any resolution (`compile_repeated_blocks(dynamic=True)`, `set_inductor_config=False`). `server.py` runs this model configuration today; the Triton server layer is still a proposal. |
+| **Same Triton Python Backend + `INT8 Weight-Only` (eager, no compile)** | **★ Best Fallback** | **`2.34 s`** (`1.98 s/img` @ `BS=4`), **`5.02 GB`**, `26.4 dB` PSNR vs BF16, **0 s** compile warmup: best if Triton frequently unloads/reloads SDXL, or on GPUs without FP8 Tensor Cores. |
+| `INT8 W8A8` (PyTorch / `torchao`) | **Breaks** | Eager is **11× slower (`23.19 s`)**; compiled **crashes** (`size(0) needs > 16, got 2`) on CFG batch-2 conditioning layers and risks texture degradation without SmoothQuant calibration. |
+| Eager `FP8 WO` / Eager `FP8 W8A8` (no compile) | **Dominated** | Eager `FP8 WO` is slower (`2.51 s`) and lower fidelity (`22.1 dB`) than `INT8 WO`; eager `FP8 W8A8` is **2.5× slower (`5.80 s`)** without kernel fusion. |
+| `torchao` with default `set_inductor_config=True` + compile | **Breaks** | Enables `max_autotune` across 700+ UNet layers, stalling compilation for 5–15+ minutes. Always pass `set_inductor_config=False`. |
+| `torchao` INT8/FP8 → `.onnx` | **Breaks** | `torch.onnx.export` cannot serialize `torchao` tensor subclasses (`AffineQuantizedTensor`/`Float8Tensor`). |
+| ONNX Runtime (`CUDAExecutionProvider`) in Triton | **Avoid** | No speedup over `1.41 s` PyTorch FP8, loses Diffusers VAE tiling, and introduces a competing CUDA `BFCAllocator` on shared VRAM. |
+| TensorRT `.engine` for SDXL on shared GPU | **Avoid** | Requires 4 FP16 ONNX exports + ModelOpt QDQ + 15–45 min `sm_120` builds; wide profiles hoard worst-case bounding-box VRAM (`168×192`), out-of-range shapes crash, Python is still needed for scheduler/tiling, and speedup is only ~`0.2 s`. |
+| Unquantized `BF16` (`10.12 GB`) | **Avoid** | Wastes ~5 GB of shared VRAM needed by FluxRT/VTON while being slower than compiled `FP8 W8A8` when batched (`1.58` vs `1.37 s/img`). It is still the fastest option in use for a single image (`1.84 s`). |
+| Triton alone (no FastAPI adapter) or no priority/VRAM caps | **Breaks** | Breaks StyleGenAI's `/v2beta` & `/v1` REST contracts; unprioritized SDXL batches spike Live VTON/FluxRT latency by >2× under contention. |
+
+### 7.4 Transferable Production Patterns Applied to `server.py`
+Seven general high-throughput inference serving patterns verified in production GPU systems are implemented directly in [server.py](../server.py):
+1. **Shape-keyed dynamic micro-batching** (`_BatchScheduler`: `(W, H, steps, cfg, num_chunks)` within `25 ms`).
+2. **Off-loop CPU post-processing** (`_encode_image_async` via `asyncio.to_thread` so Pillow never stalls `/health` and overlaps with the next GPU pass).
+3. **Fail-loud GPU guard** (`SDXL_REQUIRE_CUDA=true` in Docker fails `/health` with `500` instead of hanging on CPU).
+4. **Batch blast-radius isolation** (upfront validation + solo retry fallback if a multi-item GPU batch fails).
+5. **Priority workload isolation** (live `/v2beta` & `/v1` at priority `0`; bulk `/batch` waves at priority `1`).
+6. **Queue vs. compute observability** (`GET /metrics` Prometheus histograms for queue, GPU infer, and CPU encode durations + batch counters).
+7. **Solo-vs-batched numerical parity verification** (`benchmarks/bench_batching.py` verifies `seed=42` solo vs. batched PSNR `26.2–30.5 dB`).
