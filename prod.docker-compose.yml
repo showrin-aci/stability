@@ -1,0 +1,78 @@
+name: sdxl-prod
+
+services:
+  api:
+    image: registry.acimisai.com/sdxl-api:${VERSION:-v1}
+    container_name: sdxl_prod_api
+    restart: unless-stopped
+    environment:
+      SDXL_API_TOKEN: ${SDXL_API_TOKEN:?set SDXL_API_TOKEN in .env}
+      SDXL_MODEL_ID: ${SDXL_MODEL_ID:-SG161222/RealVisXL_V5.0}
+      SDXL_VAE_ID: ${SDXL_VAE_ID:-madebyollin/sdxl-vae-fp16-fix}
+      SDXL_DEFAULT_STEPS: ${SDXL_DEFAULT_STEPS:-25}
+      SDXL_DEFAULT_CFG: ${SDXL_DEFAULT_CFG:-6.0}
+      SDXL_QUANTIZATION: ${SDXL_QUANTIZATION:-fp8_w8a8}
+      SDXL_COMPILE: ${SDXL_COMPILE:-true}
+      SDXL_REQUIRE_CUDA: "true"
+      SDXL_MAX_BATCH_SIZE: ${SDXL_MAX_BATCH_SIZE:-1}
+      SDXL_BATCH_WAIT_MS: ${SDXL_BATCH_WAIT_MS:-25}
+      SDXL_MAX_QUEUE_DEPTH: ${SDXL_MAX_QUEUE_DEPTH:-16}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # The chosen host GPU is always index 0 inside the container.
+      CUDA_VISIBLE_DEVICES: "0"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+    ports:
+      - "${SDXL_PORT:-8009}:8009"
+    volumes:
+      - ${MODEL_CACHE_DIR:-./volume_data/huggingface_hub}:/root/.cache/huggingface/hub
+    networks: [sdxl-net]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${SDXL_GPU_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8009/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 1200s  # the first start downloads about 7 GB of weights
+
+  prometheus:
+    image: prom/prometheus:v3.13.1
+    container_name: sdxl_prod_prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks: [sdxl-net]
+
+  grafana:
+    image: grafana/grafana:13.2.0
+    container_name: sdxl_prod_grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "${GRAFANA_PORT:-3009}:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    networks: [sdxl-net]
+    depends_on: [prometheus]
+
+networks:
+  sdxl-net:
+
+volumes:
+  prometheus_data:
+  grafana_data:
