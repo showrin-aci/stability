@@ -28,6 +28,8 @@ There is no unit test suite, linter or build step. The smoke test runs the app i
 
 Always use `--workers 1`: each worker loads its own copy of the model into VRAM, and the queue is in-process.
 
+Triton stack: `docker compose -f docker-compose.triton.yml up -d --build`, then `benchmarks/smoke_triton.py` against the running API.
+
 ## Architecture
 
 The whole service is `server.py`, a FastAPI app that imitates parts of the Stability AI REST API so that the separate StyleGenAI backend can point `STABILITY_API_HOST` at it and keep its existing client code.
@@ -47,6 +49,8 @@ The whole service is `server.py`, a FastAPI app that imitates parts of the Stabi
 - Both paths give sample `i` its own generator seeded with `seed + i`; the responses report those seeds, so keep the two in step.
 - `state.pending*` and `SDXL_MAX_QUEUE_DEPTH` count images, not requests. `submit` reserves slots before its first `await`.
 - Scheduler queues and `state.pending*` are touched only on the event loop. Pipeline calls belong inside `with gpu_lock, torch.inference_mode():`, off the event loop.
+
+**Triton backend (`SDXL_BACKEND=triton`, `docker-compose.triton.yml`):** the API process keeps auth, queueing and batching, and `_infer_batch_sync` sends each GPU pass to Triton over gRPC. `triton_models/sdxl/1/model.py` imports `server.py` and calls the same function in `local` mode, so there is one inference path. A new job field must be added to `_TRITON_JOB_FIELDS`. The compute cap comes from NVIDIA MPS, not Triton, and protects only models on the same MPS server.
 
 **Long prompts:** `_encode_long_prompt_batch` splits prompts into 75-token chunks for both CLIP encoders and passes embeddings to the pipeline. Passing raw prompt strings instead would bring back 77-token truncation.
 

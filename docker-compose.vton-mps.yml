@@ -1,0 +1,27 @@
+# Override for the separate VTON project: moves both VTON services to the GPU that SDXL uses and
+# connects them to its MPS server (gpu-mps in docker-compose.triton.yml, which must be running).
+# Run from the VTON project folder; this restarts both services:
+#   docker compose -f prod.docker-compose.yml -f <path to this file> up -d vton-fashn vton-flux-rt
+# If gpu-mps is ever recreated, recreate these services too.
+
+x-mps: &mps
+  ipc: container:gpu-mps
+  environment:
+    CUDA_MPS_PIPE_DIRECTORY: /mps
+  volumes:
+    - gpu_mps_pipe:/mps
+  deploy:
+    resources:
+      reservations:
+        devices: !override
+          - driver: nvidia
+            device_ids: ["${SDXL_GPU_ID:-1}"]
+            capabilities: [gpu]
+
+services:
+  vton-fashn: *mps
+  vton-flux-rt: *mps
+
+volumes:
+  gpu_mps_pipe:
+    external: true

@@ -1,0 +1,92 @@
+# SDXL behind NVIDIA Triton, sharing one GPU with other models through NVIDIA MPS.
+#   docker compose -f docker-compose.triton.yml up -d --build
+# Use this or docker-compose.yml, not both: they publish the same host port.
+name: sdxl-triton
+
+x-gpu: &gpu
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          device_ids: ["${SDXL_GPU_ID:-1}"]
+          capabilities: [gpu]
+
+services:
+  # Owns the GPU's MPS server. Every model that shares the GPU must connect to it, or the
+  # compute cap does not protect that model. Restarting it disconnects all of them.
+  mps:
+    image: ubuntu:24.04
+    container_name: gpu-mps
+    restart: unless-stopped
+    ipc: shareable
+    init: true
+    environment: &mps_env
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      CUDA_MPS_PIPE_DIRECTORY: /mps
+      CUDA_MPS_LOG_DIRECTORY: /tmp
+    command: ["nvidia-cuda-mps-control", "-f"]
+    volumes:
+      - mps_pipe:/mps
+    deploy: *gpu
+    healthcheck:
+      test: ["CMD-SHELL", "echo get_default_active_thread_percentage | nvidia-cuda-mps-control"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  triton:
+    build:
+      context: .
+      dockerfile: Dockerfile.triton
+    container_name: sdxl-triton
+    restart: unless-stopped
+    ipc: service:mps
+    depends_on:
+      mps:
+        condition: service_healthy
+    environment:
+      <<: *mps_env
+      CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: "${SDXL_GPU_PERCENT:-20}"
+      SDXL_VRAM_LIMIT_GB: "${SDXL_VRAM_LIMIT_GB:-9}"
+      SDXL_BACKEND: local  # inside Triton the pipeline runs in-process
+      SDXL_REQUIRE_CUDA: "true"
+      SDXL_MODEL_ID: "${SDXL_MODEL_ID:-SG161222/RealVisXL_V5.0}"
+      SDXL_VAE_ID: "${SDXL_VAE_ID:-madebyollin/sdxl-vae-fp16-fix}"
+      SDXL_QUANTIZATION: "${SDXL_QUANTIZATION:-fp8_w8a8}"
+      SDXL_COMPILE: "${SDXL_COMPILE:-true}"
+      SDXL_DEFAULT_CFG: "${SDXL_DEFAULT_CFG:-6.0}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+    volumes:
+      - mps_pipe:/mps
+      - ${SDXL_HF_HUB_DIR:-hf_hub}:/root/.cache/huggingface/hub
+    deploy: *gpu
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/v2/models/sdxl/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 600s
+
+  # Same API, auth and queue as before; needs no GPU.
+  api:
+    build: .
+    container_name: sdxl-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SDXL_BACKEND: triton
+      SDXL_TRITON_URL: triton:8001
+      SDXL_REQUIRE_CUDA: "false"
+      HF_HOME: /root/.cache/huggingface
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+    ports:
+      - "${SDXL_PORT:-8009}:8009"
+    volumes:
+      - ${SDXL_HF_HUB_DIR:-hf_hub}:/root/.cache/huggingface/hub
+
+volumes:
+  mps_pipe:
+    name: gpu_mps_pipe
+  hf_hub:

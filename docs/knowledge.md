@@ -430,8 +430,8 @@ StyleGenAI (/v2beta, /v1, /batch) ──► Thin FastAPI Adapter (CPU: auth, for
                                                     ▼
                     ┌────────────────────────────────────────────────────────┐
                     │         NVIDIA Triton Inference Server (Blackwell)     │
-                    │  • Priority Queueing: Live VTON / FluxRT > SDXL live   │
-                    │                       > Fashion VTON / SDXL /batch     │
+                    │  • Compute shares set by NVIDIA MPS, not by Triton     │
+                    │    (Triton priorities only apply within one model)     │
                     │  • Explicit Model Control (load/unload if VRAM tight)  │
                     │  • Unified Prometheus /metrics + /v2/health/ready      │
                     ├──────────────────┬──────────────────┬──────────────────┤
@@ -445,16 +445,16 @@ StyleGenAI (/v2beta, /v1, /batch) ──► Thin FastAPI Adapter (CPU: auth, for
 ### 7.2 Shared-VRAM & Compute Contention Safeguards
 1. **Prevent PyTorch allocator hoarding**: Set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in every PyTorch service and enforce per-model VRAM ceilings (`torch.cuda.set_per_process_memory_fraction`, e.g., `~7.5 GB` cap for SDXL on 96 GB). Always leave **10–15% (~10–14 GB) free VRAM headroom** for per-process CUDA contexts (`~0.5–1.0 GB` each), TensorRT workspaces, and simultaneous activation spikes.
 2. **Protect real-time p99 latency on Live VTON & FluxRT**: During live benchmarks on GPU 1, a competing 100%-util GPU workload slowed SDXL **2.3×** (`2.34 s → 5.41 s`, `1.85 s → 4.42 s`). Mitigate contention by:
-   - Using **Triton priority queues** so real-time Live VTON / FluxRT preempts SDXL `/batch` and Fashion VTON.
+   - Not relying on **Triton priority queues** for this: they order requests within one model, not between models, and Triton has no GPU-percentage setting.
    - Keeping **`SDXL_MAX_BATCH_SIZE=2`** when tightly co-located (`5.03 GB` peak — only `+0.01 GB` over solo, +14% throughput, and `~4 s` GPU hold time instead of `7.9–15.7 s`).
    - Using the default **`FP8 W8A8 + regional compile`**: at `BS=2` it holds the GPU for `2.88 s` against `4.13 s` for `INT8 WO`.
-   - Using **NVIDIA MPS** (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`) if running separate containers on the same GPU, or placing real-time models (FluxRT + Live VTON) on separate GPUs from batch models (SDXL + Fashion VTON) across the 3-GPU host.
+   - Using **NVIDIA MPS** (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`) with every model on the same MPS server (with SDXL at 20%, a busy neighbour slowed 11% on the shared server and 48% outside it), or placing real-time models (FluxRT + Live VTON) on separate GPUs from batch models (SDXL + Fashion VTON) across the 3-GPU host.
 
 ### 7.3 Final Design Decision Matrix: What Wins vs. What Breaks
 
 | Choice | Verdict | Why / What Breaks |
 |---|---|---|
-| **Thin FastAPI → Triton (Python Backend) + `FP8 W8A8 PerRow + regional torch.compile` + VAE tiling** | **★ Best Production Choice** | **`2.16 s`** solo, **`1.37 s/img`** at `BS=4`, **`5.06 GB`** peak VRAM, no stalls after the startup warm-up, any resolution (`compile_repeated_blocks(dynamic=True)`, `set_inductor_config=False`). `server.py` runs this model configuration today; the Triton server layer is still a proposal. |
+| **Thin FastAPI → Triton (Python Backend) + `FP8 W8A8 PerRow + regional torch.compile` + VAE tiling** | **★ Best Production Choice** | **`2.16 s`** solo, **`1.37 s/img`** at `BS=4`, **`5.06 GB`** peak VRAM, no stalls after the startup warm-up, any resolution (`compile_repeated_blocks(dynamic=True)`, `set_inductor_config=False`). `server.py` runs this model configuration today; the Triton layer is in `docker-compose.triton.yml` (SDXL only; the VTON models stay in their own containers). |
 | **Same Triton Python Backend + `INT8 Weight-Only` (eager, no compile)** | **★ Best Fallback** | **`2.34 s`** (`1.98 s/img` @ `BS=4`), **`5.02 GB`**, `26.4 dB` PSNR vs BF16, **0 s** compile warmup: best if Triton frequently unloads/reloads SDXL, or on GPUs without FP8 Tensor Cores. |
 | `INT8 W8A8` (PyTorch / `torchao`) | **Breaks** | Eager is **11× slower (`23.19 s`)**; compiled **crashes** (`size(0) needs > 16, got 2`) on CFG batch-2 conditioning layers and risks texture degradation without SmoothQuant calibration. |
 | Eager `FP8 WO` / Eager `FP8 W8A8` (no compile) | **Dominated** | Eager `FP8 WO` is slower (`2.51 s`) and lower fidelity (`22.1 dB`) than `INT8 WO`; eager `FP8 W8A8` is **2.5× slower (`5.80 s`)** without kernel fusion. |

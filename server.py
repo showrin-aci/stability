@@ -5,12 +5,14 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import hmac
 import io
+import json
 import logging
 import os
 from pathlib import Path
 import secrets
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 from dotenv import load_dotenv
@@ -26,6 +28,7 @@ from diffusers import (
 )
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
+import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field
 import torch
@@ -59,6 +62,12 @@ SDXL_REQUIRE_CUDA = _env_bool("SDXL_REQUIRE_CUDA", False)
 SDXL_MAX_QUEUE_DEPTH = max(1, int(os.getenv("SDXL_MAX_QUEUE_DEPTH", "16")))
 SDXL_MAX_BATCH_SIZE = max(1, int(os.getenv("SDXL_MAX_BATCH_SIZE", "1")))
 SDXL_BATCH_WAIT_MS = max(0, int(os.getenv("SDXL_BATCH_WAIT_MS", "25")))
+# "local" runs the pipeline in this process; "triton" sends each GPU pass to an NVIDIA Triton server.
+SDXL_BACKEND = os.getenv("SDXL_BACKEND", "local").strip().lower()
+SDXL_TRITON_URL = os.getenv("SDXL_TRITON_URL", "localhost:8001")
+SDXL_TRITON_TIMEOUT_S = float(os.getenv("SDXL_TRITON_TIMEOUT_S", "300"))
+if SDXL_BACKEND not in ("local", "triton"):
+    raise ValueError(f"Unsupported SDXL_BACKEND={SDXL_BACKEND!r}; expected 'local' or 'triton'")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 # Backwards-compatible alias
@@ -656,8 +665,74 @@ class _BatchJob:
         return (self.width, self.height, self.steps, self.cfg_scale, self.num_chunks)
 
 
+# ---------------------------------------------------------------------------
+# NVIDIA Triton backend (SDXL_BACKEND=triton); the model side is triton_models/sdxl/1/model.py
+# ---------------------------------------------------------------------------
+
+_TRITON_JOB_FIELDS = (
+    "prompt", "negative_prompt", "width", "height", "steps", "cfg_scale", "samples", "seed"
+)
+_triton_client: Any = None
+
+
+def _triton_infer(jobs: list[_BatchJob]) -> tuple[np.ndarray, dict[str, Any]]:
+    from tritonclient.grpc import InferInput
+
+    payload = json.dumps({"jobs": [{f: getattr(j, f) for f in _TRITON_JOB_FIELDS} for j in jobs]})
+    tensor = InferInput("request", [1], "BYTES")
+    tensor.set_data_from_numpy(np.array([payload.encode()], dtype=object))
+    result = _triton_client.infer("sdxl", [tensor], client_timeout=SDXL_TRITON_TIMEOUT_S)
+    return result.as_numpy("images"), json.loads(result.as_numpy("info")[0])
+
+
+def _infer_batch_triton(jobs: list[_BatchJob]) -> list[list[Image.Image]]:
+    images, _ = _triton_infer(jobs)
+    expected = sum(j.samples for j in jobs)
+    if len(images) != expected:
+        raise RuntimeError(f"Triton returned {len(images)} images, expected {expected}")
+    pil_images = iter([Image.fromarray(a) for a in images])
+    return [[next(pil_images) for _ in range(j.samples)] for j in jobs]
+
+
+def _connect_triton() -> None:
+    """Once Triton serves the model, load the tokenizers (to count prompt chunks) and model info."""
+    from transformers import CLIPTokenizer
+
+    _, info = _triton_infer([])
+    state.pipe = SimpleNamespace(
+        tokenizer=CLIPTokenizer.from_pretrained(SDXL_MODEL_ID, subfolder="tokenizer"),
+        tokenizer_2=CLIPTokenizer.from_pretrained(SDXL_MODEL_ID, subfolder="tokenizer_2"),
+    )
+    state.device = "triton"
+    state.dtype = info["dtype"]
+    state.quantization = info["quantization"]
+    state.compiled = info["compiled"]
+    state.gpu_name = info["gpu_name"]
+    logger.info("Connected to Triton at %s: %s", SDXL_TRITON_URL, info)
+
+
+async def _watch_triton() -> None:
+    """Keep state.ready in step with Triton, so /health follows Triton restarts."""
+    global _triton_client
+    from tritonclient.grpc import InferenceServerClient
+
+    _triton_client = InferenceServerClient(SDXL_TRITON_URL)
+    while True:
+        try:
+            ready = await asyncio.to_thread(_triton_client.is_model_ready, "sdxl", client_timeout=5)
+            if ready and not state.ready:
+                await asyncio.to_thread(_connect_triton)
+        except Exception as exc:
+            ready = False
+            logger.info("Waiting for Triton at %s: %s", SDXL_TRITON_URL, exc)
+        state.ready = ready
+        await asyncio.sleep(5 if ready else 2)
+
+
 def _infer_batch_sync(jobs: list[_BatchJob]) -> list[list[Image.Image]]:
     """Run a homogeneous batch of SDXL jobs in one GPU UNet pass."""
+    if SDXL_BACKEND == "triton":
+        return _infer_batch_triton(jobs)
     if len(jobs) == 1:
         j = jobs[0]
         return [
@@ -1002,7 +1077,10 @@ async def lifespan(app: FastAPI):
             "SDXL_API_TOKEN is required. Set SDXL_API_TOKEN in .env or environment variables."
         )
     batch_scheduler.start()
-    loader_task = asyncio.create_task(asyncio.to_thread(_load_pipeline))
+    if SDXL_BACKEND == "triton":
+        loader_task = asyncio.create_task(_watch_triton())
+    else:
+        loader_task = asyncio.create_task(asyncio.to_thread(_load_pipeline))
     yield
     await batch_scheduler.stop()
     if not loader_task.done():

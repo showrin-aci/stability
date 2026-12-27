@@ -55,6 +55,34 @@ export HF_HOME="$HOME/.cache/huggingface"
 uvicorn server:app --host 0.0.0.0 --port 8009 --workers 1
 ```
 
+### Option 3: Triton, sharing one GPU with the VTON models
+
+`docker-compose.triton.yml` runs SDXL inside NVIDIA Triton and caps it at 20% of the GPU's compute. The API, auth and port do not change. Use it instead of `docker-compose.yml`, not alongside it.
+
+```bash
+docker compose -f docker-compose.triton.yml up -d --build
+SDXL_API_TOKEN=<your key> .venv/bin/python benchmarks/smoke_triton.py
+```
+
+| Container | Role |
+|---|---|
+| `gpu-mps` | NVIDIA MPS server that enforces the compute cap |
+| `sdxl-triton` | Triton with the SDXL model (`triton_models/sdxl`) |
+| `sdxl-api` | `server.py` with `SDXL_BACKEND=triton`; uses no GPU |
+
+- **The Docker host must allow `gpu-mps`.** On the 3-GPU server, the Docker authorization policy currently rejects it, so an administrator has to approve it first. The cap has not been tested inside this stack yet.
+- **The VTON containers must join the same MPS server**, or the cap does not protect them. `docker-compose.vton-mps.yml` is the override for that; it restarts both VTON services.
+- **Models on one MPS server share GPU faults**: a fatal GPU error in one can bring down the others.
+
+The cap was measured with SDXL running directly on GPU 1 (1024x1024, 25 steps), using a second SDXL process as the busy neighbour:
+
+| Setup | SDXL per image | Neighbour per image |
+|---|---|---|
+| SDXL at 100%, alone | 2.46 s | - |
+| SDXL at 20%, alone | 5.82 s | - |
+| SDXL at 20%, neighbour on the same MPS server | 6.89 s | 2.46 s -> 2.74 s |
+| SDXL at 20%, neighbour not on MPS | 10.42 s | 2.61 s -> 3.86 s |
+
 ### Connecting StyleGenAI
 Set these environment variables on your StyleGenAI backend (no trailing slash on the host URL):
 
@@ -186,6 +214,12 @@ HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 SDXL_API_TOKEN=bench-t
 | `SDXL_MAX_BATCH_SIZE` | `1` | Maximum images combined into a single GPU UNet pass (`1` = solo lowest-latency default; `2` or `4` enables burst coalescing) |
 | `SDXL_BATCH_WAIT_MS` | `25` | Dynamic micro-batching collection window in ms (`0` disables extra waiting) |
 | `SDXL_MAX_QUEUE_DEPTH` | `16` | Maximum queued + active images (a request with `samples=4` counts as 4) before returning HTTP `503` |
+| `SDXL_BACKEND` | `local` | `local` runs the model in the API process; `triton` sends it to a Triton server |
+| `SDXL_TRITON_URL` | `localhost:8001` | Triton gRPC address when `SDXL_BACKEND=triton` |
+| `SDXL_TRITON_TIMEOUT_S` | `300` | Seconds to wait for one Triton GPU pass |
+| `SDXL_GPU_ID` | `1` | Triton stack only: host GPU to use |
+| `SDXL_GPU_PERCENT` | `20` | Triton stack only: SDXL's maximum share of GPU compute |
+| `SDXL_VRAM_LIMIT_GB` | `9` | Triton stack only: PyTorch VRAM cap for SDXL |
 | `SDXL_PORT` | `8009` | Host port mapped by Docker Compose (container listens on `8009`) |
 | `CUDA_VISIBLE_DEVICES` | `1` | Host GPU index for native Python runs |
 | `LOG_LEVEL` | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
