@@ -13,7 +13,7 @@ Point your StyleGenAI backend's `STABILITY_API_HOST` at this service to replace 
   - `GET /metrics` — Prometheus-compatible queue, inference, batch-size, encode-time, and VRAM metrics
 - **Best free low-VRAM quality**: Defaults to `SG161222/RealVisXL_V5.0` + `madebyollin/sdxl-vae-fp16-fix` with **DPM++ 2M Karras** (25 steps, CFG `6.0`).
 - **50% less peak VRAM (INT8 or Blackwell FP8)**: `torchao` **FP8 W8A8 + regional `torch.compile`** (default: `5.06 GB` peak VRAM, `2.16 s` solo, **`1.37 s/img`** batched, compiled during startup, any resolution) or **INT8 Weight-Only** (`SDXL_QUANTIZATION=int8_weight_only`, `SDXL_COMPILE=false`: `5.02 GB`, `2.34 s`, zero warmup).
-- **Dynamic micro-batching & non-blocking I/O**: Automatically coalesces concurrent shape-compatible requests into a single GPU UNet pass (up to `SDXL_MAX_BATCH_SIZE=4` within `SDXL_BATCH_WAIT_MS=25`), prioritizes live `/v2beta` and `/v1` traffic ahead of bulk `/batch` waves, isolates batch failures via solo fallback, and runs Pillow image encoding off the event loop.
+- **Priority queue, optional micro-batching & non-blocking I/O**: Runs at `SDXL_MAX_BATCH_SIZE=1` by default for lowest solo latency (`~2.2 s`) and zero batch-wait overhead (raise `SDXL_MAX_BATCH_SIZE` to `2` or `4` to coalesce concurrent shape-compatible requests within `SDXL_BATCH_WAIT_MS=25`), prioritizes live `/v2beta` and `/v1` traffic ahead of bulk `/batch` waves, isolates batch failures via solo fallback, and runs Pillow image encoding off the event loop.
 - **No 77-token prompt truncation**: Built-in batched dual-CLIP encoder preserves 100+ token fashion prompts (lighting, framing, fabric weave) without extra packages.
 - **Production guards**: Required fail-closed API key loaded from `.env` (`Authorization: Bearer <key>` or `X-API-Key: <key>`, verified with `hmac.compare_digest`), optional fail-loud `SDXL_REQUIRE_CUDA=true`, `--workers 1`, bounded async queue (`SDXL_MAX_QUEUE_DEPTH=16` images), disconnect check before GPU work, and non-blocking background startup.
 
@@ -183,7 +183,7 @@ HF_HOME="$HOME/.cache/huggingface" CUDA_VISIBLE_DEVICES=1 SDXL_API_TOKEN=bench-t
 | `SDXL_QUANTIZATION` | `fp8_w8a8` | Quantization mode: `int8_weight_only`, `fp8_weight_only`, `fp8_w8a8`, or `none` |
 | `SDXL_COMPILE` | `true` | `torch.compile` the UNet transformer blocks and warm them up before `/health` reports ready. Needed for `fp8_w8a8`; set `false` with `int8_weight_only`. Needs a C compiler (`gcc`/`g++`) at runtime |
 | `SDXL_REQUIRE_CUDA` | `false` (`true` in Docker) | Fail `/health` with `500` instead of silently falling back to CPU when no GPU is visible |
-| `SDXL_MAX_BATCH_SIZE` | `4` | Maximum images combined into a single GPU UNet pass |
+| `SDXL_MAX_BATCH_SIZE` | `1` | Maximum images combined into a single GPU UNet pass (`1` = solo lowest-latency default; `2` or `4` enables burst coalescing) |
 | `SDXL_BATCH_WAIT_MS` | `25` | Dynamic micro-batching collection window in ms (`0` disables extra waiting) |
 | `SDXL_MAX_QUEUE_DEPTH` | `16` | Maximum queued + active images (a request with `samples=4` counts as 4) before returning HTTP `503` |
 | `SDXL_PORT` | `8009` | Host port mapped by Docker Compose (container listens on `8009`) |

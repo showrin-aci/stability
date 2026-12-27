@@ -57,7 +57,7 @@ SDXL_QUANTIZATION = os.getenv("SDXL_QUANTIZATION", "fp8_w8a8").strip().lower()
 SDXL_COMPILE = _env_bool("SDXL_COMPILE", True)
 SDXL_REQUIRE_CUDA = _env_bool("SDXL_REQUIRE_CUDA", False)
 SDXL_MAX_QUEUE_DEPTH = max(1, int(os.getenv("SDXL_MAX_QUEUE_DEPTH", "16")))
-SDXL_MAX_BATCH_SIZE = max(1, int(os.getenv("SDXL_MAX_BATCH_SIZE", "4")))
+SDXL_MAX_BATCH_SIZE = max(1, int(os.getenv("SDXL_MAX_BATCH_SIZE", "1")))
 SDXL_BATCH_WAIT_MS = max(0, int(os.getenv("SDXL_BATCH_WAIT_MS", "25")))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
